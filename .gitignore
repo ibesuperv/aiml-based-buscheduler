@@ -1,0 +1,52 @@
+####################################
+# Python (backend)
+####################################
+backend/venv/
+**/__pycache__/
+*.py[cod]
+
+# Python build / cache
+*.pyo
+*.pyd
+
+####################################
+# Large ML / AI model files
+####################################
+*.pt
+*.onnx
+*.h5
+*.weights
+
+####################################
+# Node / Frontend
+####################################
+frontend/node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+####################################
+# Environment files
+####################################
+.env
+.env.*
+!.env.example
+
+####################################
+# Frontend build output (Vite / React)
+####################################
+frontend/dist/
+frontend/build/
+
+####################################
+# OS / Editor junk
+####################################
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+####################################
+# Logs
+####################################
+*.log
