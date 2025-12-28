@@ -11,6 +11,9 @@ CORS(app, resources={r"/*": {"origins": "*"}})
 
 model = YOLO("yolov8l.pt")
 
+# -------------------------------
+# ROUTES
+# -------------------------------
 ROUTES = [
     {"id": 1, "name": "Route 1: Northern Express", "path": ["B1", "B2", "B3", "B4", "B5"]},
     {"id": 2, "name": "Route 2: Central Link", "path": ["B1", "B2", "B3", "B6", "B7"]},
@@ -18,14 +21,15 @@ ROUTES = [
     {"id": 4, "name": "Route 4: Southern Edge", "path": ["B1", "B2", "B3", "B6", "B10"]},
 ]
 
-
+# Splitting stands
 BRANCH_SPLITS = {"B3": 2, "B6": 3}
 
-
-BUS_CAPACITY = 20              
-MIN_FREQUENCY_SEC = 10.0       
-MAX_BUSES_PER_ROUTE = 50       
-PENALTY_PER_BUS = 8.0          
+# ------------------------- TUNABLE PARAMETERS -------------------------
+BUS_CAPACITY = 20              # people per bus
+MIN_FREQUENCY_SEC = 10.0       # minimum allowed dispatch interval (seconds)
+MAX_BUSES_PER_ROUTE = 50       # upper hard cap per route
+PENALTY_PER_BUS = 8.0          # penalty per bus in objective (higher => fewer buses)
+# --------------------------------------------------------------------
 
 def count_people_from_file(file):
     """Decode image and count people with YOLO (class 0)."""
@@ -63,13 +67,13 @@ def count_people():
     if request.method == 'OPTIONS':
         return jsonify({"message": "preflight OK"}), 200
 
-
+    # Read inputs
     try:
-        total_buses = int(request.form.get("total_buses", 0))   
+        total_buses = int(request.form.get("total_buses", 0))   # depot fleet
     except:
         total_buses = 0
     try:
-        total_cycles = int(request.form.get("total_cycles", 0)) 
+        total_cycles = int(request.form.get("total_cycles", 0)) # cycle duration in seconds
     except:
         total_cycles = 0
 
@@ -81,7 +85,9 @@ def count_people():
     if total_buses < 0:
         return jsonify({"error": "total_buses must be non-negative"}), 400
 
-
+    # ---------------------------------------------------
+    # PEOPLE COUNTING
+    # ---------------------------------------------------
     slots = [f"B{i}" for i in range(1, 11)]
     slot_counts = {}
     for s in slots:
@@ -95,7 +101,9 @@ def count_people():
         else:
             slot_counts[s] = 0
 
-
+    # ---------------------------------------------------
+    # ROUTE-WISE AGGREGATION (with branch splits)
+    # ---------------------------------------------------
     route_data = []
     for route in ROUTES:
         total_people = 0.0
@@ -111,7 +119,9 @@ def count_people():
             "total_people": float(round(total_people, 2))
         })
 
-  
+    # ---------------------------------------------------
+    # PROBABILITIES
+    # ---------------------------------------------------
     P_total = sum(r["total_people"] for r in route_data)
     for r in route_data:
         if P_total <= 0:
@@ -119,7 +129,9 @@ def count_people():
         else:
             r["probability"] = round((r["total_people"] / P_total) * 100.0, 2)
 
-
+    # ---------------------------------------------------
+    # Validate enough fleet for minimum 1 bus per route
+    # ---------------------------------------------------
     num_routes = len(route_data)
     if total_buses < num_routes:
         return jsonify({
@@ -128,22 +140,24 @@ def count_people():
             "provided": total_buses
         }), 400
 
-
+    # ---------------------------------------------------
+    # Compute min_required and max_useful per route
+    # ---------------------------------------------------
     min_required = {}
     max_useful = {}
     for r in route_data:
         rid = r["route_id"]
         ppl = r["total_people"]
-
+        # minimum required by capacity (but at least 1)
         if ppl <= 0:
-            need = 1   # atleast 1 bus
+            need = 1   # policy: at least 1 bus even if no current passengers
         else:
             need = math.ceil(ppl / BUS_CAPACITY)
             need = max(1, need)
         need = min(need, MAX_BUSES_PER_ROUTE)
         min_required[rid] = need
 
-
+        # max useful buses given min frequency cap (beyond this, freq cannot decrease)
         if total_cycles > 0:
             useful = int(math.floor(total_cycles / MIN_FREQUENCY_SEC))
             useful = max(1, useful)
@@ -152,12 +166,15 @@ def count_people():
         useful = min(useful, MAX_BUSES_PER_ROUTE)
         max_useful[rid] = useful
 
-
+    # ---------------------------------------------------
+    # Initial allocation = min_required (guarantees at least 1 per route)
+    # ---------------------------------------------------
     alloc = {r["route_id"]: min_required[r["route_id"]] for r in route_data}
     used = sum(alloc.values())
 
-
+    # Safety: if initial used > total_buses (shouldn't happen due to earlier check), trim to match fleet
     if used > total_buses:
+        # reduce from routes with least people, but keep at least 1
         sorted_by_people = sorted(route_data, key=lambda x: x["total_people"])
         idx = 0
         excess = used - total_buses
@@ -170,7 +187,10 @@ def count_people():
                 idx += 1
         used = sum(alloc.values())
 
-
+    # ---------------------------------------------------
+    # Greedy AIML allocation: assign remaining useful buses based on marginal gain
+    # ---------------------------------------------------
+    # Precompute route infos
     route_infos = []
     for r in route_data:
         route_infos.append({
@@ -181,46 +201,52 @@ def count_people():
             "buses_allocated": alloc[r["route_id"]]
         })
 
-
+    # function to compute marginal benefit of adding one bus to route idx
     def marginal_gain_add(route_infos_local, idx):
         before = total_objective(route_infos_local, total_cycles if total_cycles>0 else 1)
         cand = copy.deepcopy(route_infos_local)
         cand[idx]["buses_allocated"] += 1
         after = total_objective(cand, total_cycles if total_cycles>0 else 1)
+        # gain is reduction in objective (positive better)
         return before - after
 
-
+    # available extra slots across routes = sum(max_useful - alloc)
     extra_slots = sum(max(0, max_useful[rid] - alloc[rid]) for rid in alloc)
     remaining_fleet = total_buses - sum(alloc.values())
 
-
+    # we only consider adding up to remaining_fleet and up to extra_slots
     additions_allowed = min(remaining_fleet, extra_slots)
 
-
+    # Greedy loop: at each step, add a bus to route with max marginal gain (> 0)
     for _ in range(additions_allowed):
         best_gain = 0.0
         best_idx = None
         for idx, rinfo in enumerate(route_infos):
             rid = rinfo["route_id"]
-
+            # cannot exceed max_useful or MAX_BUSES_PER_ROUTE
             if rinfo["buses_allocated"] >= max_useful[rid]:
                 continue
             if rinfo["buses_allocated"] >= MAX_BUSES_PER_ROUTE:
                 continue
-
+            # compute gain
             g = marginal_gain_add(route_infos, idx)
             if g > best_gain:
                 best_gain = g
                 best_idx = idx
         if best_idx is None or best_gain <= 1e-6:
-
+            # no positive marginal gain: stop assigning
             break
-
+        # apply best addition
         route_infos[best_idx]["buses_allocated"] += 1
 
+    # After greedy assignments, compute final used and saved
     final_used = sum(r["buses_allocated"] for r in route_infos)
     saved_buses = max(0, total_buses - final_used)
 
+    # ---------------------------------------------------
+    # Prepare response (same JSON shape)
+    # frequency_minutes is in seconds per frontend convention
+    # ---------------------------------------------------
     response_routes = []
     for r in route_infos:
         buses = int(r["buses_allocated"])

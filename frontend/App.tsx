@@ -4,7 +4,7 @@ import { NODES, EDGES } from './constants';
 import { Route, BackendResponse, RouteAnalytics, RouteStats } from './types';
 import { findPath } from './utils/graph';
 import { Bus, MapPin, Play, AlertTriangle, Navigation, CheckCircle, Info, ChevronDown, BarChart3, Calculator, ScanEye, Bike, Clock, TrendingUp, Users, RotateCcw } from 'lucide-react';
-import "./index.css"
+import './index.css';
 
 
 export default function App() {
